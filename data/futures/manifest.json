@@ -14631,6 +14631,12 @@
 "src": "udiff"
 },
 "2026-12-16": {
+"status": "ok",
+"rows": 651,
+"stocks": 218,
+"src": "udiff"
+},
+"2026-12-17": {
 "status": "none"
 }
 }
