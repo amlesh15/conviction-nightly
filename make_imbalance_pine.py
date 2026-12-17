@@ -3,7 +3,7 @@
 #   1. reads today's imbalance levels from the sheet (Rule Dashboard imb_sup1..3 / imb_res1..3, plus the NIFTY Imbalance tab)
 #   2. adds any NEW level to the permanent tab "Imbalance Log" (symbol, level, first seen, last seen, open?). Old levels are never deleted;
 #      a level that is no longer on the sheet (price closed through it) stays in the log, marked open = N.
-#   3. writes imbalance_levels.pine with EVERY level in the log, all black. Open levels are solid, filled ones dotted.
+#   3. writes imbalance_levels.pine with EVERY open level in the log, all black, with labels offset to the right.
 #   Usage: python make_imbalance_pine.py [--selftest]      env: GCP_SA_JSON, SHEET_ID
 # ==================================================================================
 import sys, datetime as dt
@@ -35,14 +35,14 @@ TEMPLATE = r'''//@version=5
 indicator("Imbalance Levels", shorttitle="IMB", overlay=true)
 
 // Imbalance (fair value gap) levels from the conviction sheet. Built __ASOF__. __COUNT__ symbols.
-// Every level ever drawn is kept. Solid = still unfilled, dotted = price has since closed through it. New levels are added each time the script is rebuilt.
+// Only open (unfilled) levels are drawn as solid lines with labels offset to the right.
 
 colB = input.color(color.black, "Line colour")
 showL = input.bool(true, "Show level labels")
+labelOffset = input.int(4, "Label right offset (bars)", minval=1, maxval=50)
 
 tk = syminfo.ticker
 var string op = ""
-var string fl = ""
 
 if barstate.isfirst
 __BLOCKS__
@@ -63,15 +63,7 @@ if barstate.islast
         if not na(v)
             array.push(ls, line.new(bar_index - 1, v, bar_index, v, extend = extend.both, color = colB, width = 1, style = line.style_solid))
             if showL
-                array.push(lb, label.new(bar_index, v, array.get(p, 1) + " " + str.tostring(v, "#.##"), style = label.style_label_left, color = color.white, textcolor = colB, size = size.small))
-    b = str.split(fl, ",")
-    for i = 0 to array.size(b) - 1
-        q = str.split(array.get(b, i), "~")
-        w = str.tonumber(array.get(q, 0))
-        if not na(w)
-            array.push(ls, line.new(bar_index - 1, w, bar_index, w, extend = extend.both, color = colB, width = 1, style = line.style_dotted))
-            if showL
-                array.push(lb, label.new(bar_index, w, "filled " + str.tostring(w, "#.##"), style = label.style_label_left, color = color.white, textcolor = colB, size = size.small))
+                array.push(lb, label.new(bar_index + labelOffset, v, array.get(p, 1) + " " + str.tostring(v, "#.##"), style = label.style_label_left, color = color.white, textcolor = colB, size = size.small))
 '''
 
 def fmt(v): return f"{v:.2f}".rstrip("0").rstrip(".")
@@ -82,9 +74,9 @@ def build_pine(log, asof):
     blocks = []
     for sym in sorted(by):
         rows = sorted(by[sym], reverse=True)[:MAX_PER_SYMBOL]   # newest first, capped
-        o = ",".join(fmt(l) + "~" + (t or "L") for f, l, p, t in rows if p == "Y"); f_ = ",".join(fmt(l) + "~F" for f, l, p, t in rows if p != "Y")
+        o = ",".join(fmt(l) + "~" + (t or "L") for f, l, p, t in rows if p == "Y")
         assert '"' not in sym and "\\" not in sym
-        blocks.append(f'    if tk == "{sym}"\n        op := "{o}"\n        fl := "{f_}"')
+        blocks.append(f'    if tk == "{sym}"\n        op := "{o}"')
     return TEMPLATE.replace("__BLOCKS__", "\n".join(blocks)).replace("__ASOF__", asof).replace("__COUNT__", str(len(by)))
 
 def today_from_sheet(sh):
@@ -121,7 +113,7 @@ def selftest():
     log = merge(log, {"A": [(100.02, "S1"), (120.0, "R1")], "NIFTY": [(23000.0, "R1")]}, "2026-10-30")      # 100.02 same level; 120 new; 90 dropped off the sheet
     d = {(r[0], r[1]): r for r in log}
     assert len(log) == 4 and d[("A", 90.0)][4] == "N" and d[("A", 120.0)][2] == "2026-10-30" and d[("A", 100.0)][3] == "2026-10-30"
-    s = build_pine(log, "2026-10-30"); assert 'if tk == "A"' in s and 'op := "120~R1,100~S1"' in s and 'fl := "90~F"' in s and "__" not in s
+    s = build_pine(log, "2026-10-30"); assert 'if tk == "A"' in s and 'op := "120~R1,100~S1"' in s and 'fl :=' not in s and "__" not in s
     print("SELFTEST OK")
 
 if __name__ == "__main__":
