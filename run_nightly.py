@@ -70,6 +70,7 @@ FIXED_TREND = [">SMMA7", "SMMA7 slope\u00b0", "Slope chg\u00b0"]
 def _is_chg(c): return str(c).startswith("Chg% ")
 def _is_dist(c): return str(c).startswith("Dist20 ")
 def _is_vx(c): return str(c).startswith("Vol\u00d7 ")        # dated volume multiples (distinct from the single max-of-3 "Vol\u00d7" alert column)
+def _is_bu(c): return str(c).startswith("BU ")
 def _trend_cols_in(dash):
     return ([c for c in dash.columns if _is_chg(c)] + FIXED_TREND[:1] + FIXED_TREND[1:] +
             [c for c in dash.columns if _is_dist(c)] + [c for c in dash.columns if _is_vx(c)])
@@ -112,6 +113,25 @@ def trend_frame(md):
     cols = ["symbol"] + [f"Chg% {l}" for l in lab] + FIXED_TREND + [f"Dist20 {l}" for l in lab] + [f"Vol\u00d7 {l}" for l in lab]
     return pd.DataFrame(rec, columns=cols)
 
+# ── last-5 buildup columns (LB / SC / SB / LU) ──
+BU_MAP = {"lng_bld": "LB", "sht_cov": "SC", "sht_bld": "SB", "lng_unv": "LU"}
+BU_COLORS = {
+    "LB": ((20 / 255, 125 / 255, 111 / 255), (1.0, 1.0, 1.0)),   # #147d6f Long Buildup
+    "SC": ((99 / 255, 201 / 255, 154 / 255), (0.1, 0.1, 0.1)),   # #63c99a Short Covering
+    "SB": ((240 / 255, 87 / 255, 111 / 255), (1.0, 1.0, 1.0)),   # #f0576f Short Buildup
+    "LU": ((246 / 255, 181 / 255, 69 / 255), (0.1, 0.1, 0.1)),   # #f6b545 Long Unwinding
+}
+
+def buildup_frame(feat, last_n=5):
+    """Last `last_n` trading sessions' buildup codes (LB/SC/SB/LU) per symbol, matching the conviction score strip."""
+    dates = sorted(feat["date"].unique())
+    l5 = dates[-last_n:]
+    sub = feat[feat["date"].isin(l5)][["symbol", "date", "buildup"]].copy()
+    sub["bu_code"] = sub["buildup"].astype(str).str.strip().map(BU_MAP).fillna("")
+    piv = sub.pivot_table(index="symbol", columns="date", values="bu_code", aggfunc="last").reindex(columns=l5).fillna("")
+    piv.columns = [f"BU {str(c)[5:]}" for c in l5]
+    return piv.reset_index()
+
 # ── table building ──
 def _vol_mult3(md, days=3, win=20):
     """MAX over last `days` days of (volume / trailing 20d SMA volume). >=2 => a high-volume day in last 3."""
@@ -149,19 +169,21 @@ def _order(dash):
     for c in LIVE_COLS:
         if c not in dash.columns: dash[c] = ""
     strip = [c for c in dash.columns if re.fullmatch(r"\d{2}-\d{2}", str(c))]
+    bu    = [c for c in dash.columns if _is_bu(c)]                 # last 5 buildups, right after conviction scores and before live columns
     vw    = [c for c in ("vwap3", "vwap5") if c in dash.columns]   # rolling 3 / 5-session VWAP PRICES (the engine still scores on their slopes)
     sup   = sorted([c for c in dash.columns if re.fullmatch(r"imb_sup\d+", c)], key=lambda x: int(x[7:]))
     res   = sorted([c for c in dash.columns if re.fullmatch(r"imb_res\d+", c)], key=lambda x: int(x[7:]))
     mid   = [c for c in ("in_imb", "Vol\u00d7", "S/R Flag") if c in dash.columns]
     tail  = [c for c in ("Signal (latest)", "Drivers (latest)", "Patterns (latest)") if c in dash.columns]
     tr    = _trend_cols_in(dash)                                  # trend snapshot block, right after the live columns
-    return dash[["symbol"] + strip + LIVE_COLS + tr + vw + sup + res + mid + tail]
+    return dash[["symbol"] + strip + bu + LIVE_COLS + tr + vw + sup + res + mid + tail]
 
 def build_tables(G, md):
     feat = G["build_features"](md)
     rule_dash, rule_hist = G["build_rule_dashboard"](feat, months=3, last_n=5)
     ni = G["nearest_imbalances"](feat)
-    dash = rule_dash.merge(ni, on="symbol", how="left").merge(_vol_mult3(md), on="symbol", how="left")
+    dash = rule_dash.merge(buildup_frame(feat, last_n=5), on="symbol", how="left")
+    dash = dash.merge(ni, on="symbol", how="left").merge(_vol_mult3(md), on="symbol", how="left")
     dash = dash.drop(columns=[c for c in ("vwap3 slp", "vwap5 slp") if c in dash.columns]).merge(_vwap_prices(md), on="symbol", how="left")
     try:
         dash = dash.merge(trend_frame(md), on="symbol", how="left")
@@ -214,6 +236,35 @@ def _flag_oversold(sh, ws, df, strip_only):
         "booleanRule": {"condition": {"type": "CUSTOM_FORMULA", "values": [{"userEnteredValue": f"=AND({tl}>-60,{tl}<=-40)"}]},
                         "format": {"backgroundColor": {"red": 1.0, "green": .75, "blue": 0.0}, "textFormat": {"bold": True}}}}}}]})
 
+def _color_buildup(sh, ws, dash):
+    """Color-code the last-5 buildup columns (LB, SC, SB, LU) using the Sensibull palette."""
+    bu_idx = [i for i, c in enumerate(dash.columns) if _is_bu(c)]
+    if not bu_idx: return
+    c0, c1 = min(bu_idx), max(bu_idx) + 1
+    rng = {"sheetId": ws.id, "startRowIndex": 1, "endRowIndex": len(dash) + 1,
+           "startColumnIndex": c0, "endColumnIndex": c1}
+    reqs = [
+        {"addConditionalFormatRule": {"index": 0, "rule": {
+            "ranges": [rng],
+            "booleanRule": {
+                "condition": {"type": "TEXT_EQ", "values": [{"userEnteredValue": code}]},
+                "format": {
+                    "backgroundColor": {"red": bg[0], "green": bg[1], "blue": bg[2]},
+                    "textFormat": {"bold": True, "foregroundColor": {"red": fg[0], "green": fg[1], "blue": fg[2]}}
+                }
+            }
+        }}}
+        for code, (bg, fg) in BU_COLORS.items()
+    ]
+    reqs.append({
+        "repeatCell": {
+            "range": rng,
+            "cell": {"userEnteredFormat": {"horizontalAlignment": "CENTER"}},
+            "fields": "userEnteredFormat.horizontalAlignment"
+        }
+    })
+    sh.batch_update({"requests": reqs})
+
 def _heat_atm(sh, ws, df):
     """CE/PE delta% green(+)/red(-) gradient; CE/PE bars green/red by that side's sign; S/R Flag colours."""
     wid = ws.id; cols = list(df.columns); reqs = []
@@ -231,7 +282,7 @@ def _heat_atm(sh, ws, df):
     for barcol, pctcol in (("CE bars", "CE \u0394%"), ("PE bars", "PE \u0394%")):
         if barcol in cols and pctcol in cols:
             bi = cols.index(barcol); pcol = re.match(r"[A-Z]+", gspread.utils.rowcol_to_a1(2, cols.index(pctcol) + 1)).group(0)
-            reqs.append(solid(bi, f"=${pcol}2>0", (0.72, 0.88, 0.70))); reqs.append(solid(bi, f"=${pcol}2<0", (0.96, 0.80, 0.80)))
+            reqs.append(solid(bi, f"=pcol2>0",(0.72,0.88,0.70)));reqs.append(solid(bi,f"={pcol}2<0", (0.96, 0.80, 0.80)))
     if "S/R Flag" in cols:
         fi = cols.index("S/R Flag")
         def txt(word, rgb): return {"addConditionalFormatRule": {"index": 0, "rule": {
@@ -370,6 +421,7 @@ def publish(dash, hist, latest, today):
         if nm in cols: i = cols.index(nm); specs.append((i, i + 1, -lim, lim))
     if specs: _heat(sh, ws, specs)                      # clears old rules first
     _flag_oversold(sh, ws, dash, strip_only=True)
+    _color_buildup(sh, ws, dash)
     _heat_atm(sh, ws, dash)
     _numfmt(sh, ws, dash)
     try: _flag_levels(sh, ws, dash)
