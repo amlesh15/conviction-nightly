@@ -23,7 +23,7 @@ def load_engine():
 # ── include weekend / special sessions (Diwali muhurat, Saturday specials) and self-heal missed sessions ──
 # The engine only looked at Mon-Fri, so a Sunday muhurat session (e.g. 8-Nov-2026) was never loaded and the next day's
 # % change was measured against Friday's close. NSE only publishes a bhavcopy for days that actually traded, so scanning
-# every calendar day is safe (no file => skipped). conviction_engine.py itself is untouched; we swap two helpers at load.
+# every calendar day is safe (no file => skipped). conviction_engine.py itself is untouched; we swap helpers at load.
 RESCAN_DAYS = 14   # also re-check this many days before the cached last date, to fill any session a transient download failure skipped
 
 def patch_sessions(G):
@@ -44,7 +44,15 @@ def patch_sessions(G):
         except Exception: pass
         start = pd.to_datetime(last) - pd.Timedelta(days=RESCAN_DAYS)
         return [x for x in _days(start, end) if x not in have]
-    G["trading_days"] = trading_days; G["_weekdays_after"] = _weekdays_after
+    _orig_finalize = G["_finalize_md"]
+    def _safe_finalize_md(raw, start, *args, **kwargs):
+        if not raw.empty:
+            raw = raw.copy()
+            for c in ("open", "high", "low", "close", "volume", "delivQty", "delivPct", "oi", "oiChgAbs", "callOI", "putOI", "pcr"):
+                if c in raw.columns:
+                    raw[c] = pd.to_numeric(raw[c], errors="coerce")
+        return _orig_finalize(raw, start, *args, **kwargs)
+    G["trading_days"] = trading_days; G["_weekdays_after"] = _weekdays_after; G["_finalize_md"] = _safe_finalize_md
 
 def seed_cache():
     """If the cache is empty, start from seed/md_raw.parquet + seed/md_members.json (committed in the repo)."""
@@ -450,3 +458,4 @@ def main():
 
 if __name__ == "__main__":
     main()
+
