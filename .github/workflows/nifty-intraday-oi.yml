@@ -8,16 +8,20 @@ on:
     - cron: "0 7 * * 1-5"
   workflow_dispatch:
     inputs:
+      asof_date:
+        description: "Optional YYYY-MM-DD to replay a past session (leave blank for live)"
+        type: string
+        default: ""
       run_once:
-        description: "Run a single snapshot and exit (good for testing)"
+        description: "Run a single live snapshot and exit (ignored if asof_date is set)"
         type: boolean
         default: true
       interval_sec:
-        description: "Polling interval in seconds"
+        description: "Polling interval in seconds (live mode)"
         type: string
         default: "60"
       max_minutes:
-        description: "Max runtime in minutes"
+        description: "Max runtime in minutes (live mode)"
         type: string
         default: "210"
 
@@ -43,11 +47,14 @@ jobs:
           SHEET_ID: ${{ secrets.SHEET_ID }}
           TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          ASOF_DATE: ${{ inputs.asof_date || '' }}
           RUN_ONCE: ${{ github.event_name == 'workflow_dispatch' && inputs.run_once == true }}
           INTERVAL_SEC: ${{ inputs.interval_sec || '60' }}
           MAX_MINUTES: ${{ inputs.max_minutes || '210' }}
         run: |
-          if [ "$RUN_ONCE" = "true" ]; then
+          if [ -n "$ASOF_DATE" ]; then
+            python nifty_intraday_oi_engine.py --asof-date "$ASOF_DATE"
+          elif [ "$RUN_ONCE" = "true" ]; then
             python nifty_intraday_oi_engine.py --once
           else
             python nifty_intraday_oi_engine.py --interval "INTERVALSEC"--max-minutes"MAX_MINUTES" --until-ist "15:35"
