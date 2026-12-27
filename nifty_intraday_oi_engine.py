@@ -5,15 +5,20 @@
 #     Layer 2 (Directional Fuel): 5m / 15m Options COI velocity + Futures OI buildup + PCR shift
 #     Layer 3 (Wall & Squeeze):   ±12 strike OTM/ITM OI & COI walls (Call/Put) + breach/squeeze check
 #
+#   Modes:
+#     - Live mode (no --asof-date): polls live every N seconds, updates Sheet, sends Telegram alerts
+#     - Replay mode (--asof-date YYYY-MM-DD): replays that full session (09:15-15:30 IST) to Sheet
+#
 #   Writes to Google Sheet tabs:
-#     - "Nifty Intraday OI" (latest decision banner + newest-first 1M log for the session)
-#     - "Nifty Signals"     (append-only log of WATCH / BUY / EXIT transitions)
+#     - "Nifty Intraday OI" (newest-first 1M log for the session)
+#     - "Nifty Signals"     (log of WATCH / BUY / EXIT transitions)
 #
 #   Env:
 #     SENSIBULL_COOKIE | GCP_SA_JSON | SHEET_ID | TELEGRAM_TOKEN (opt) | TELEGRAM_CHAT_ID (opt)
 #
 #   Usage:
 #     python nifty_intraday_oi_engine.py --once
+#     python nifty_intraday_oi_engine.py --asof-date 2026-12-24
 #     python nifty_intraday_oi_engine.py --interval 60 --max-minutes 210 --until-ist 15:35
 # ==================================================================================
 import os
@@ -37,7 +42,7 @@ STRIKE_WINDOW = 12          # ±12 strikes around ATM (±600 pts)
 WALL_PROXIMITY = 35.0       # points within an OI wall to flag DEFENDING / SQUEEZING
 LIVE_TAB = "Nifty Intraday OI"
 SIGNALS_TAB = "Nifty Signals"
-MAX_SHEET_ROWS = 180        # keep last 180 ticks (~3 hrs) newest-first in the live tab
+MAX_SHEET_ROWS = 400        # fits a full 375-min NSE session (09:15-15:30 IST)
 LOG_CSV = "nifty_intraday_log.csv"
 SIGNALS_CSV = "nifty_signals_log.csv"
 
@@ -114,7 +119,13 @@ def pick_expiries(oi_payload: dict) -> tuple[str, list[str], dict]:
     return nearest, all_exps, nearest_only
 
 
-def fetch_intraday_series(sess: requests.Session, nearest_exp: str, all_exps: list[str], nearest_only: dict) -> pd.DataFrame:
+def fetch_intraday_series(
+    sess: requests.Session,
+    nearest_exp: str,
+    all_exps: list[str],
+    nearest_only: dict,
+    offset: str | None = None,
+) -> pd.DataFrame:
     """Fetches 1M intraday series for Spot, Options OI/COI, Futures OI/COI, PCR, MaxPain, IV, VIX, ATM Straddle."""
     fut_exps = {k: {"enabled": (k == nearest_exp)} for k in all_exps}
     iv_exps = {k: {"enabled": False} for k in all_exps}
@@ -122,7 +133,7 @@ def fetch_intraday_series(sess: requests.Session, nearest_exp: str, all_exps: li
     payload = {
         "underlying": UNDERLYING,
         "interval": "1M",
-        "offset": None,
+        "offset": offset,
         "update_atm": True,
         "client_atm_strikes_map": {},
         "chart_keys": [
@@ -224,6 +235,53 @@ def fetch_intraday_series(sess: requests.Session, nearest_exp: str, all_exps: li
     return df
 
 
+def fetch_session_for_date(
+    sess: requests.Session,
+    nearest_exp: str,
+    all_exps: list[str],
+    nearest_only: dict,
+    asof_date: str,
+    max_steps: int = 15,
+) -> pd.DataFrame:
+    """Walks backwards via offset until all 1M bars for `asof_date` (YYYY-MM-DD, 09:15-15:30 IST) are fetched."""
+    frames = []
+    seen_ts = set()
+    offset = None
+
+    for step in range(max_steps):
+        chunk = fetch_intraday_series(sess, nearest_exp, all_exps, nearest_only, offset=offset)
+        if chunk.empty:
+            break
+        new_rows = chunk[~chunk["ts"].isin(seen_ts)]
+        if new_rows.empty:
+            break
+        frames.append(new_rows)
+        seen_ts.update(new_rows["ts"].tolist())
+
+        all_df = pd.concat(frames, ignore_index=True)
+        dates_ist = all_df["ts_dt"].dt.tz_convert(IST).dt.strftime("%Y-%m-%d")
+        min_d, max_d = dates_ist.min(), dates_ist.max()
+        print(f"  [asof fetch {step + 1}] {len(all_df):,} bars | range {min_d} .. {max_d}")
+
+        # Stop once we have passed earlier than asof_date (ensures full 09:15-15:30 coverage for asof_date)
+        if min_d < asof_date:
+            break
+
+        earliest_utc = all_df["ts_dt"].min().tz_convert("UTC") - pd.Timedelta(minutes=1)
+        offset = earliest_utc.strftime("%Y-%m-%dT%H:%M:%SZ")
+        time.sleep(0.4)
+
+    if not frames:
+        return pd.DataFrame()
+
+    df = pd.concat(frames, ignore_index=True).drop_duplicates(subset=["ts"]).sort_values("ts_dt").reset_index(drop=True)
+    t_ist = df["ts_dt"].dt.tz_convert(IST)
+    df["date_ist"] = t_ist.dt.strftime("%Y-%m-%d")
+    df["hhmm"] = t_ist.dt.hour * 60 + t_ist.dt.minute
+    day_df = df[(df["date_ist"] == asof_date) & (df["hhmm"] >= 9 * 60 + 15) & (df["hhmm"] <= 15 * 60 + 30)].reset_index(drop=True)
+    return day_df
+
+
 # ─────────────────────────── 2. STRIKE WALL & COI BUCKETS ───────────────────────────
 def analyze_strike_chain(oi_data: dict, coi_data: dict | None, spot: float, atm: float, prev_oi_data: dict | None) -> dict:
     lo_k = atm - STRIKE_WINDOW * STRIKE_STEP
@@ -254,7 +312,7 @@ def analyze_strike_chain(oi_data: dict, coi_data: dict | None, spot: float, atm:
     if not rows:
         return {
             "call_wall1": np.nan, "call_wall2": np.nan, "put_wall1": np.nan, "put_wall2": np.nan,
-            "call_wall_status": "UNKNOWN", "put_wall_status": "UNKNOWN",
+            "call_wall_status": "HIST_NA", "put_wall_status": "HIST_NA",
             "top_cotm_coi_pos": np.nan, "top_potm_coi_pos": np.nan,
             "top_cotm_coi_neg": np.nan, "top_potm_coi_neg": np.nan,
         }
@@ -354,7 +412,11 @@ def evaluate_engine(df: pd.DataFrame, walls: dict, prev_state: str = "SIT OUT") 
 
     net_coi_5m = d_put_5m - d_call_5m
     net_coi_15m = d_put_15m - d_call_15m
-    tot_oi = max(float(last["call_oi"] + last["put_oi"]), 1e6)
+    tot_oi = max(
+        (0.0 if math.isnan(last["call_oi"]) else float(last["call_oi"])) +
+        (0.0 if math.isnan(last["put_oi"]) else float(last["put_oi"])),
+        1e6,
+    )
     coi_score = 0.55 * _clip(net_coi_5m / (tot_oi * 0.0025)) + 0.45 * _clip(net_coi_15m / (tot_oi * 0.005))
 
     spot_5m = _delta_n(df["spot"], 5)
@@ -467,16 +529,14 @@ def open_sheet():
     return gspread.authorize(creds).open_by_key(sid)
 
 
-def _get_or_create_ws(sh, title: str, rows: int = 250, cols: int = 28):
+def _get_or_create_ws(sh, title: str, rows: int = 420, cols: int = 28):
     try:
         return sh.worksheet(title)
     except gspread.WorksheetNotFound:
-        ws = sh.add_worksheet(title=title, rows=rows, cols=cols)
-        return ws
+        return sh.add_worksheet(title=title, rows=rows, cols=cols)
 
 
 def _apply_live_formatting(sh, ws):
-    """Applies clean conditional formatting to Action, Regime, and Bias Score columns once per run."""
     wid = ws.id
     meta = sh.fetch_sheet_metadata()
     cnt = next((len(s.get("conditionalFormats", [])) for s in meta["sheets"] if s["properties"]["sheetId"] == wid), 0)
@@ -499,7 +559,6 @@ def _apply_live_formatting(sh, ws):
             }
         }
 
-    # Bias Score gradient (col index 5)
     reqs.append({
         "addConditionalFormatRule": {
             "index": 0,
@@ -513,10 +572,8 @@ def _apply_live_formatting(sh, ws):
             },
         }
     })
-    # Regime colors (col index 4)
     reqs.append(text_rule(4, "EXPANSION", (0.08, 0.49, 0.44), (1.0, 1.0, 1.0)))
     reqs.append(text_rule(4, "THETA DECAY", (0.93, 0.93, 0.93), (0.3, 0.3, 0.3)))
-    # Action colors (col index 6)
     reqs.append(text_rule(6, "BUY CE", (0.08, 0.49, 0.44), (1.0, 1.0, 1.0)))
     reqs.append(text_rule(6, "BUY PE", (0.94, 0.34, 0.44), (1.0, 1.0, 1.0)))
     reqs.append(text_rule(6, "WATCH", (0.96, 0.71, 0.27), (0.1, 0.1, 0.1)))
@@ -573,10 +630,9 @@ class SheetPublisher:
         row = [_clean_val(res.get(c)) for c in LOG_COLS]
         row_date = str(res["ts"])[:10]
         if self.session_date and row_date != self.session_date:
-            self.history_rows = []  # fresh trading session => reset live tab history
+            self.history_rows = []
         self.session_date = row_date
 
-        # Replace top row if same timestamp, else prepend newest-first
         if self.history_rows and self.history_rows[0] and str(self.history_rows[0][0]) == str(res["ts"]):
             self.history_rows[0] = row
         else:
@@ -588,6 +644,24 @@ class SheetPublisher:
 
         if is_signal:
             self.ws_sig.append_row(row, value_input_option="USER_ENTERED")
+
+    def push_replay_session(self, all_rows: list[dict], signal_rows: list[dict]):
+        """Bulk-writes a full replayed session (newest-first) to Nifty Intraday OI and its signals to Nifty Signals."""
+        if self.sh is None:
+            return
+        live_vals = [[_clean_val(r.get(c)) for c in LOG_COLS] for r in reversed(all_rows)][:MAX_SHEET_ROWS]
+        self.ws_live.clear()
+        self.ws_live.resize(rows=max(len(live_vals) + 10, 50), cols=len(LOG_COLS) + 2)
+        self.ws_live.update(values=[LOG_COLS] + live_vals, range_name="A1", value_input_option="USER_ENTERED")
+
+        sig_vals = [[_clean_val(r.get(c)) for c in LOG_COLS] for r in signal_rows]
+        self.ws_sig.clear()
+        self.ws_sig.resize(rows=max(len(sig_vals) + 10, 50), cols=len(LOG_COLS) + 2)
+        self.ws_sig.update(values=[LOG_COLS] + sig_vals, range_name="A1", value_input_option="USER_ENTERED")
+        try:
+            _apply_live_formatting(self.sh, self.ws_sig)
+        except Exception:
+            pass
 
 
 def send_telegram(res: dict, nearest_exp: str):
@@ -630,7 +704,61 @@ def print_strip(res: dict, nearest_exp: str):
     print("=" * 96)
 
 
-# ─────────────────────────── 5. MAIN LOOP ───────────────────────────
+# ─────────────────────────── 5. AS-OF-DATE REPLAY MODE ───────────────────────────
+def run_asof_replay(cookie: str, asof_date: str):
+    """Replays an entire historical trading day (09:15-15:30 IST) and writes all ticks + signals to Google Sheet."""
+    sess = make_session(cookie)
+    pub = SheetPublisher()
+    oi_payload = fetch_oi_chart(sess, chart_selection="oi")
+    nearest_exp, all_exps, nearest_only = pick_expiries(oi_payload)
+
+    print(f"Replaying Nifty Intraday OI for as-of date: {asof_date} (sheet={'ON' if pub.sh else 'OFF'})")
+    day_df = fetch_session_for_date(sess, nearest_exp, all_exps, nearest_only, asof_date)
+    if day_df.empty:
+        sys.exit(f"No 1M intraday data found for {asof_date} (market holiday or outside Sensibull's intraday lookback).")
+
+    n = len(day_df)
+    print(f"Loaded {n} 1M bars for {asof_date} ({day_df.iloc[0]['ts']} .. {day_df.iloc[-1]['ts']})")
+
+    hist_walls = {
+        "call_wall1": np.nan, "call_wall2": np.nan, "put_wall1": np.nan, "put_wall2": np.nan,
+        "call_wall_status": "HIST_NA", "put_wall_status": "HIST_NA",
+        "top_cotm_coi_pos": np.nan, "top_potm_coi_pos": np.nan,
+        "top_cotm_coi_neg": np.nan, "top_potm_coi_neg": np.nan,
+    }
+
+    all_rows = []
+    signal_rows = []
+    prev_state = "SIT OUT"
+    spots = day_df["spot"].to_numpy(float)
+
+    for i in range(15, n):
+        sub = day_df.iloc[: i + 1]
+        res = evaluate_engine(sub, hist_walls, prev_state=prev_state)
+
+        # Annotate forward 15m & 30m Nifty spot move on BUY signals so performance is visible right in the sheet
+        if res["action"] in ("BUY CE", "BUY PE"):
+            sign = 1.0 if res["action"] == "BUY CE" else -1.0
+            p15 = round(sign * (spots[min(n - 1, i + 15)] - spots[i]), 1)
+            p30 = round(sign * (spots[min(n - 1, i + 30)] - spots[i]), 1)
+            res["reason"] = f"{res['reason']} | Fwd: 15m {p15:+.1f} pts, 30m {p30:+.1f} pts"
+
+        all_rows.append(res)
+        if res["action"] != prev_state and res["action"] != "SIT OUT":
+            signal_rows.append(res)
+
+        prev_state = res["action"] if res["action"] in ("BUY CE", "BUY PE") else "SIT OUT"
+
+    buys = [r for r in signal_rows if r["action"] in ("BUY CE", "BUY PE")]
+    print(f"\nReplay complete for {asof_date}: {len(all_rows)} bars evaluated | {len(signal_rows)} transitions | {len(buys)} BUY signals")
+    for r in buys:
+        print(f"  [{r['ts'][11:16]}] {r['action']:6s} @ {r['spot']} | Bias {r['bias_score']:+.1f} | {r['reason']}")
+
+    pub.push_replay_session(all_rows, signal_rows)
+    print(f"Updated '{LIVE_TAB}' ({len(all_rows)} rows) and '{SIGNALS_TAB}' ({len(signal_rows)} rows) for {asof_date}.")
+
+
+# ─────────────────────────── 6. LIVE POLLING MODE ───────────────────────────
 def _past_cutoff_ist(until_ist: str) -> bool:
     if not until_ist:
         return False
@@ -647,7 +775,7 @@ def run_engine(cookie: str, interval_sec: int = 60, once: bool = False, max_minu
     last_written_ts = None
     start_mono = time.monotonic()
 
-    print(f"Started Nifty Intraday OI Engine | sheet={'ON' if pub.sh else 'OFF'} | interval={interval_sec}s | once={once}")
+    print(f"Started Nifty Intraday OI Engine (LIVE) | sheet={'ON' if pub.sh else 'OFF'} | interval={interval_sec}s | once={once}")
 
     while True:
         try:
@@ -707,21 +835,27 @@ def run_engine(cookie: str, interval_sec: int = 60, once: bool = False, max_minu
 def main():
     ap = argparse.ArgumentParser(description="Nifty Intraday Options Buying Engine (Sensibull)")
     ap.add_argument("--cookie", default=os.environ.get("SENSIBULL_COOKIE", ""), help="Sensibull browser cookie")
+    ap.add_argument("--asof-date", default=os.environ.get("ASOF_DATE", ""), help="Optional YYYY-MM-DD to replay a past session")
     ap.add_argument("--interval", type=int, default=60, help="Polling interval in seconds (default: 60)")
     ap.add_argument("--max-minutes", type=int, default=210, help="Max runtime per run in minutes (default: 210)")
     ap.add_argument("--until-ist", default="15:35", help="Stop time in IST HH:MM (default: 15:35; empty to disable)")
-    ap.add_argument("--once", action="store_true", help="Run a single snapshot and exit")
+    ap.add_argument("--once", action="store_true", help="Run a single live snapshot and exit")
     args = ap.parse_args()
 
     if not args.cookie.strip():
         sys.exit("Error: pass --cookie '<cookie>' or set SENSIBULL_COOKIE env var.")
-    run_engine(
-        args.cookie.strip(),
-        interval_sec=args.interval,
-        once=args.once,
-        max_minutes=args.max_minutes,
-        until_ist=args.until_ist,
-    )
+
+    asof = args.asof_date.strip()
+    if asof:
+        run_asof_replay(args.cookie.strip(), asof)
+    else:
+        run_engine(
+            args.cookie.strip(),
+            interval_sec=args.interval,
+            once=args.once,
+            max_minutes=args.max_minutes,
+            until_ist=args.until_ist,
+        )
 
 
 if __name__ == "__main__":
