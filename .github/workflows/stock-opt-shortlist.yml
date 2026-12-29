@@ -54,10 +54,14 @@ jobs:
           BT_START: ${{ inputs.bt_start || '2026-10-28' }}
           BT_END: ${{ inputs.bt_end || '2026-11-26' }}
         run: |
-          if [ "$MODE" = "backtest" ]; then
-            python stock_opt_shortlist.py --backtest --start "BTSTART"--end"BT_END"
-          elif [ -n "$ASOF_DATE" ]; then
-            python stock_opt_shortlist.py --asof "$ASOF_DATE"
+          if [ "${MODE}" = "backtest" ]; then
+            python stock_opt_shortlist.py \
+              --backtest \
+              --start "${BT_START}" \
+              --end "${BT_END}"
+          elif [ -n "${ASOF_DATE}" ]; then
+            python stock_opt_shortlist.py \
+              --asof "${ASOF_DATE}"
           else
             python stock_opt_shortlist.py
           fi
