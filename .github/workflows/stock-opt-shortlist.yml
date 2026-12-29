@@ -1,0 +1,64 @@
+name: stock-opt-shortlist
+
+on:
+  schedule:
+    # Runs Mon-Fri at 20:15 IST (14:45 UTC), right after nightly-conviction refreshes fno_cache
+    - cron: "45 14 * * 1-5"
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "Mode: shortlist or backtest"
+        type: choice
+        default: "backtest"
+        options:
+          - shortlist
+          - backtest
+      asof_date:
+        description: "Optional YYYY-MM-DD for shortlist mode (blank = latest)"
+        type: string
+        default: ""
+      bt_start:
+        description: "Backtest start date (YYYY-MM-DD)"
+        type: string
+        default: "2026-10-28"
+      bt_end:
+        description: "Backtest end date (YYYY-MM-DD)"
+        type: string
+        default: "2026-11-26"
+
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+      - run: pip install -r requirements.txt
+      - name: Restore data cache
+        uses: actions/cache@v4
+        with:
+          path: fno_cache
+          key: fno-shortlist-${{ github.run_id }}
+          restore-keys: fno-
+      - name: Run Stock Options Shortlist / Backtest
+        env:
+          GCP_SA_JSON: ${{ secrets.GCP_SA_JSON }}
+          SHEET_ID: ${{ secrets.SHEET_ID }}
+          START_DATE: ${{ vars.START_DATE || '2023-08-01' }}
+          CACHE_DIR: ${{ github.workspace }}/fno_cache
+          MODE: ${{ github.event_name == 'workflow_dispatch' && inputs.mode || 'shortlist' }}
+          ASOF_DATE: ${{ inputs.asof_date || '' }}
+          BT_START: ${{ inputs.bt_start || '2026-10-28' }}
+          BT_END: ${{ inputs.bt_end || '2026-11-26' }}
+        run: |
+          if [ "$MODE" = "backtest" ]; then
+            python stock_opt_shortlist.py --backtest --start "BTSTART"--end"BT_END"
+          elif [ -n "$ASOF_DATE" ]; then
+            python stock_opt_shortlist.py --asof "$ASOF_DATE"
+          else
+            python stock_opt_shortlist.py
+          fi
+
