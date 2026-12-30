@@ -11,6 +11,9 @@ on:
         type: boolean
         default: false
 
+permissions:
+  contents: write
+
 jobs:
   run:
     runs-on: ubuntu-latest
@@ -36,3 +39,19 @@ jobs:
           FULL_REBUILD: ${{ inputs.full_rebuild || 'false' }}
           CACHE_DIR: ${{ github.workspace }}/fno_cache
         run: python run_nightly.py
+      - name: Generate Dhan Pine Script
+        env:
+          GCP_SA_JSON: ${{ secrets.GCP_SA_JSON }}
+          SHEET_ID: ${{ secrets.SHEET_ID }}
+        run: python make_imbalance_pine.py
+      - name: Commit updated Pine Script to repo
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add imbalance_levels.pine
+          if git diff --staged --quiet; then
+            echo "No changes in imbalance_levels.pine"
+          else
+            git commit -m "Update imbalance_levels.pine"
+            git push
+          fi
