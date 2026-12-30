@@ -26,7 +26,7 @@ SHEET_TAB = "Nifty Raw Footprint"
 
 TARGET_PTS   = 80.0
 STOP_PTS     = 40.0
-HORIZON_BARS = 6    # 6 x 5m = 30 minutes
+HORIZON_BARS = 12    # 6 x 5m = 30 minutes
 
 
 def find_nifty_fut_sec_id() -> tuple[int, str, str]:
