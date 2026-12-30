@@ -24,8 +24,8 @@ OF_URL = "https://ticks.dhan.co/orderflow/getOrderFlow/v2"
 IST = dt.timezone(dt.timedelta(hours=5, minutes=30))
 SHEET_TAB = "Nifty Raw Footprint"
 
-TARGET_PTS   = 80.0
-STOP_PTS     = 40.0
+TARGET_PTS   = 120
+STOP_PTS     = 60
 HORIZON_BARS = 12    # 6 x 5m = 30 minutes
 
 
