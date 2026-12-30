@@ -1,0 +1,29 @@
+name: nifty-fut-engine
+
+on:
+  workflow_dispatch:
+    inputs:
+      days:
+        description: "Calendar days back to replay"
+        type: string
+        default: "14"
+
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+      - run: pip install -r requirements.txt
+      - name: Run Nifty Futures Dual-Regime Engine
+        env:
+          DHAN_ACCESS_TOKEN: ${{ secrets.DHAN_ACCESS_TOKEN }}
+          SENSIBULL_COOKIE: ${{ secrets.SENSIBULL_COOKIE }}
+          GCP_SA_JSON: ${{ secrets.GCP_SA_JSON }}
+          SHEET_ID: ${{ secrets.SHEET_ID }}
+        run: python nifty_fut_engine.py --days ${{ inputs.days || '14' }}
+
