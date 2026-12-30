@@ -2,6 +2,7 @@ name: nightly-conviction
 
 on:
   schedule:
+    # Mon-Fri at 8:00 PM IST (14:30 UTC)
     - cron: "30 14 * * 1-5"
   workflow_dispatch:
     inputs:
@@ -27,11 +28,11 @@ jobs:
           path: fno_cache
           key: fno-${{ github.run_id }}
           restore-keys: fno-
-      - name: Build and publish
+      - name: Build and publish Conviction Dashboard
         env:
           GCP_SA_JSON: ${{ secrets.GCP_SA_JSON }}
           SHEET_ID: ${{ secrets.SHEET_ID }}
           START_DATE: ${{ vars.START_DATE || '2023-08-01' }}
-          FULL_REBUILD: ${{ inputs.full_rebuild }}
+          FULL_REBUILD: ${{ inputs.full_rebuild || 'false' }}
           CACHE_DIR: ${{ github.workspace }}/fno_cache
         run: python run_nightly.py
