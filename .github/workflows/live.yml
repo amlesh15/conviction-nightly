@@ -1,0 +1,47 @@
+name: live-conviction-prices
+
+on:
+  schedule:
+    # Session 1: 09:15 AM IST (03:45 UTC) Mon-Fri
+    - cron: "45 3 * * 1-5"
+    # Session 2: 12:30 PM IST (07:00 UTC) Mon-Fri — hands off cleanly until 15:35 IST
+    - cron: "0 7 * * 1-5"
+  workflow_dispatch:
+    inputs:
+      run_once:
+        description: "Run a single refresh and exit"
+        type: boolean
+        default: true
+      interval_sec:
+        description: "Refresh interval in seconds"
+        type: string
+        default: "300"
+
+concurrency:
+  group: live-conviction-prices
+  cancel-in-progress: true
+
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 230
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+      - run: pip install -r requirements.txt
+      - name: Refresh Live Prices
+        env:
+          GCP_SA_JSON: ${{ secrets.GCP_SA_JSON }}
+          SHEET_ID: ${{ secrets.SHEET_ID }}
+          SENSIBULL_COOKIE: ${{ secrets.SENSIBULL_COOKIE }}
+          RUN_ONCE: ${{ github.event_name == 'workflow_dispatch' && inputs.run_once == true }}
+          INTERVAL_SEC: ${{ inputs.interval_sec || '300' }}
+        run: |
+          if [ "${RUN_ONCE}" = "true" ]; then
+            python run_live.py --once
+          else
+            python run_live.py --interval "${INTERVAL_SEC}" --max-minutes 210 --until-ist "15:35"
+          fi
