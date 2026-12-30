@@ -4,3 +4,4 @@ requests
 pyarrow
 gspread
 google-auth
+scipy
